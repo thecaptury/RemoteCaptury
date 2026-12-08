@@ -15,6 +15,10 @@ message(STATUS "working on remotecaptury library")
 include_directories(../include)
 add_library(RemoteCaptury SHARED RemoteCaptury.cpp)
 add_library(RemoteCapturyStatic STATIC RemoteCaptury.cpp)
+if (ANDROID)
+	# __android_log_print is used for logging; set when building with the NDK's CMake toolchain file
+	target_link_libraries(RemoteCaptury log)
+endif (ANDROID)
 
 set(Python3_USE_STATIC_LIBS OFF)
 find_package (Python3 COMPONENTS Development)
