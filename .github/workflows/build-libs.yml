@@ -1,0 +1,171 @@
+name: Build native libraries
+
+# Builds the RemoteCaptury shared library for various platforms and bundles them, without any
+# folder hierarchy, as RemoteCaptury-libs.zip:
+#
+#   RemoteCaptury-windows-x86_64.dll
+#   RemoteCaptury-windows-arm64.dll
+#   RemoteCaptury-linux-x86_64.so
+#   RemoteCaptury-linux-arm64.so
+#   RemoteCaptury-macos-universal.dylib        (arm64 + x86_64)
+#   RemoteCaptury-android-arm64-v8a.so
+#   RemoteCaptury-android-armeabi-v7a.so
+#   RemoteCaptury-android-x86.so
+#   RemoteCaptury-android-x86_64.so
+#
+# On a published release the zip is attached to the release.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths: ['RemoteCaptury.*', 'captury/**', 'CMakeLists.txt', '.github/workflows/build-libs.yml']
+  pull_request:
+    paths: ['RemoteCaptury.*', 'captury/**', 'CMakeLists.txt', '.github/workflows/build-libs.yml']
+
+jobs:
+  windows:
+    name: Windows ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: x86_64, platform: x64,   runner: windows-latest }
+          - { name: arm64,  platform: ARM64, runner: windows-11-arm }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        shell: bash
+        # /MT links the C runtime statically so users do not need the VC++ redistributable
+        run: |
+          cmake -S . -B build -A ${{ matrix.platform }} -DCMAKE_CXX_FLAGS_RELEASE="/MT /O2 /Ob2 /DNDEBUG"
+          cmake --build build --config Release --target RemoteCaptury
+      - name: Stage
+        shell: bash
+        run: |
+          mkdir stage
+          cp build/Release/RemoteCaptury.dll stage/RemoteCaptury-windows-${{ matrix.name }}.dll
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lib-windows-${{ matrix.name }}
+          path: stage
+
+  linux:
+    name: Linux ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: x86_64, runner: ubuntu-latest }
+          - { name: arm64,  runner: ubuntu-24.04-arm }
+    # build on an old distribution so the library runs on older glibc versions as well
+    container: ubuntu:20.04
+    steps:
+      - name: Install toolchain
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential cmake ca-certificates git
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
+          cmake --build build --target RemoteCaptury
+      - name: Stage
+        run: |
+          mkdir stage
+          cp build/libRemoteCaptury.so stage/RemoteCaptury-linux-${{ matrix.name }}.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lib-linux-${{ matrix.name }}
+          path: stage
+
+  macos:
+    name: macOS universal
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=10.15
+          cmake --build build --target RemoteCaptury
+      - name: Sign (ad-hoc) and check
+        # ad-hoc only: Apple Silicon refuses unsigned code. Distribution outside the Unity editor
+        # additionally needs a Developer ID signature and notarization.
+        run: |
+          codesign --force -s - build/libRemoteCaptury.dylib
+          lipo -info build/libRemoteCaptury.dylib
+      - name: Stage
+        run: |
+          mkdir stage
+          cp build/libRemoteCaptury.dylib stage/RemoteCaptury-macos-universal.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lib-macos-universal
+          path: stage
+
+  android:
+    name: Android ${{ matrix.abi }}
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        abi: [arm64-v8a, armeabi-v7a, x86, x86_64]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        # ANDROID_NDK_HOME is provided by the runner image
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+                -DANDROID_ABI=${{ matrix.abi }} -DANDROID_PLATFORM=android-21 -DANDROID_STL=c++_static \
+                -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON
+          cmake --build build --target RemoteCaptury
+      - name: Stage
+        run: |
+          mkdir stage
+          cp build/libRemoteCaptury.so stage/RemoteCaptury-android-${{ matrix.abi }}.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lib-android-${{ matrix.abi }}
+          path: stage
+
+  package:
+    name: Bundle
+    needs: [windows, linux, macos, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # to attach the zip to a release
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: lib-*
+          path: libs
+          merge-multiple: true
+      - name: Check that every library is present
+        run: |
+          missing=0
+          for f in RemoteCaptury-windows-x86_64.dll RemoteCaptury-windows-arm64.dll \
+                   RemoteCaptury-linux-x86_64.so RemoteCaptury-linux-arm64.so \
+                   RemoteCaptury-macos-universal.dylib \
+                   RemoteCaptury-android-arm64-v8a.so RemoteCaptury-android-armeabi-v7a.so \
+                   RemoteCaptury-android-x86.so RemoteCaptury-android-x86_64.so; do
+            if [ -s "libs/$f" ]; then ls -l "libs/$f"; else echo "MISSING: $f"; missing=1; fi
+          done
+          exit $missing
+      - name: Zip
+        run: cd libs && zip ../RemoteCaptury-libs.zip *
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RemoteCaptury-libs
+          path: RemoteCaptury-libs.zip
+      - name: Attach to release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" RemoteCaptury-libs.zip --clobber --repo "${{ github.repository }}"
