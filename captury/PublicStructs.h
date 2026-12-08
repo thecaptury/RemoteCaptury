@@ -114,6 +114,15 @@ struct CapturyActor {
 	char**		metaDataValues;
 };
 
+struct CapturyActor2 {
+	CapturyActor*	capturyActor;
+
+	char*		_capturySkel;
+	int32_t		_capturySkelSize;
+	char*		_capturyDofs;
+	int32_t		_capturyDofsSize;
+};
+
 struct CapturyTransform {
 	float		translation[3];	// translation
 	float		rotation[3];	// XYZ Euler angles
@@ -123,6 +132,7 @@ enum CapturyPoseFlags {CAPTURY_LEFT_FOOT_ON_GROUND = 0x01, CAPTURY_RIGHT_FOOT_ON
 
 struct CapturyPose {
 	int32_t			actor;
+	uint32_t		frame;		// UINT32_MAX when not assigned
 	uint64_t		timestamp;	// in microseconds - since the start of Captury Live
 	int32_t			numTransforms;
 	CapturyTransform*	transforms;	// one CapturyTransform per joint in global (world space) coordinates
@@ -131,6 +141,14 @@ struct CapturyPose {
 	uint32_t		flags;		// feet-on-ground
 	int32_t			numBlendShapes;
 	float*			blendShapeActivations;
+};
+
+struct CapturyDofPose {
+	int32_t			actor;
+	uint32_t		frame;		// UINT32_MAX when not assigned
+	uint64_t		timestamp;	// in microseconds - since the start of Captury Live
+	uint32_t		numDofs;
+	float*			dofs;
 };
 
 struct CapturyIMUPose {
@@ -174,16 +192,30 @@ struct CapturyImage {
 	int32_t		width;
 	int32_t		height;
 	int32_t		camera;		// camera index
+	uint32_t	frame;		// UINT32_MAX when not assigned
 	uint64_t	timestamp;	// in microseconds
 	uint8_t*	data;		// packed image data: stride = width*3 bytes
 					// data is expected to be formatted as RGB
 	uint8_t*	gpuData;
 };
 
+struct CapturyImage2 {
+	int32_t		width;
+	int32_t		height;
+	int32_t		camera;		// camera index
+	uint32_t	frame;		// UINT32_MAX when not assigned
+	uint64_t	timestamp;	// in microseconds
+	uint8_t*	data;		// packed image data: stride = width*3 bytes
+					// data is expected to be formatted as RGB
+	uint8_t*	gpuData;
+	int		isCpuDataPinned;// 0 ~ normal allocation, 1 ~ allocated with Captury pinnd mempool
+};
+
 struct CapturyDepthImage {
 	int32_t		width;
 	int32_t		height;
-	int32_t		camera;
+	int32_t		camera;		// camera index
+	uint32_t	frame;		// UINT32_MAX when not assigned
 	uint64_t	timestamp;	// in microseconds
 	uint16_t*	data;		// packed image data: stride = width*2 bytes
 };
