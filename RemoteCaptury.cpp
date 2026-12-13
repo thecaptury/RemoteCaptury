@@ -757,6 +757,10 @@ const char* Captury_getHumanReadableMessageType(CapturyPacketTypes type)
 		return "<discovery>";
 	case capturyReveal:
 		return "<reveal>";
+	case capturyActors3:
+		return "<actors3>";
+	case capturyBlobs:
+		return "<blobs>";
 	}
 	return "<unknown message type>";
 }
@@ -1395,6 +1399,8 @@ bool RemoteCaptury::receive(std::vector<char>& buffer)
 			}
 			actor->numBlendShapes = 0;
 			actor->numMetaData = 0;
+			actor->numBlobs = 0;
+			actor->blobs = nullptr;
 			/*int numTransmittedJoints = std::min<int>((cap->size - sizeof(CapturyActorPacket)) / sizeof(CapturyJointPacket), actor->numJoints);
 			for (int j = 0; j < numTransmittedJoints; ++j) {
 				strcpy(actor->joints[j].name, cap->joints[j].name);
@@ -1553,6 +1559,37 @@ bool RemoteCaptury::receive(std::vector<char>& buffer)
 				unlockMutex(&mutex);
 			break;
 		}
+		case capturyBlobs: {
+			CapturyActorBlobsPacket* cb = (CapturyActorBlobsPacket*)p;
+			if (size < (int)sizeof(CapturyActorBlobsPacket) || cb->numBlobs < 0) {
+				log("received malformed blobs packet (size %d)\n", size);
+				break;
+			}
+			// never read beyond what was actually received
+			int numBlobs = std::min<int>(cb->numBlobs, (size - (int)sizeof(CapturyActorBlobsPacket)) / (int)sizeof(CapturyBlobPacket));
+			lockMutex(&mutex);
+			if (actorsById.count(cb->actorId) && actorsById[cb->actorId]) {
+				CapturyActor_p actor = actorsById[cb->actorId];
+				CapturyBlob* blobs = (numBlobs != 0) ? new CapturyBlob[numBlobs] : nullptr;
+				for (int i = 0; i < numBlobs; ++i) {
+					blobs[i].parent = cb->blobs[i].parent;
+					blobs[i].size = cb->blobs[i].size;
+					for (int x = 0; x < 3; ++x) {
+						blobs[i].offset[x] = cb->blobs[i].offset[x];
+						blobs[i].color[x] = cb->blobs[i].color[x] / 255.0f;
+					}
+				}
+				delete[] actor->blobs; // nullptr unless blobs were received before
+				actor->blobs = blobs;
+				actor->numBlobs = numBlobs;
+				CapturyActorStatus status = actorData[actor->id].status;
+				unlockMutex(&mutex);
+				log("received %d blobs for actor %x\n", numBlobs, actor->id);
+				if (actorChangedCallback)
+					actorChangedCallback(this, actor->id, status, actorChangedArg);
+			} else
+				unlockMutex(&mutex);
+			break; }
 		case capturyCamera: {
 			CapturyCamera camera;
 			CapturyCameraPacket* ccp = (CapturyCameraPacket*)p;
@@ -1723,8 +1760,10 @@ void RemoteCaptury::deleteActors()
 {
 	log("deleting all actors\n");
 	lockMutex(&mutex);
-	for (auto it : actorsById)
+	for (auto it : actorsById) {
 		delete[] it.second->joints;
+		delete[] it.second->blobs;
+	}
 	actorsById.clear();
 
 	std::vector<int> deletedActorIds;
