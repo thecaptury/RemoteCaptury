@@ -27,11 +27,13 @@ CAPTURY_DLL_EXPORT RemoteCaptury* Captury_create();
 // destroy the RemoteCaptury object handle
 CAPTURY_DLL_EXPORT int Captury_destroy(RemoteCaptury* rc);
 
-// returns the number of discovered servers
+// looks for servers on the network without connecting to them. blocks for up to 1.5 seconds.
+// returns the number of discovered servers (0 if there are none)
 // port = 0 uses default port 2101
 // multicastAddress = NULL or "" uses "239.255.210.1"
-// remoteAddresses will contain the IP addresses of the discovered servers <ip>:<port>;<ip2>:<port2>;...
-// use Captury_freeString() to free the returned string
+// *serverNames will contain the addresses of all discovered servers <ip>:<port>;<ip2>:<port2>;...
+// *serverNames is NULL if no server was found. otherwise use Captury_freeString() to free it
+// can be called on a handle that is not connected. do not call it concurrently with Captury_connect() on the same handle
 CAPTURY_DLL_EXPORT int Captury_discoverServers(RemoteCaptury* rc, unsigned short port, const char* multicastAddress, char** serverNames);
 
 // returns 1 if successful, 0 otherwise

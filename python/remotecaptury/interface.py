@@ -218,6 +218,7 @@ class RemoteCaptury:
         return _remotecaptury.setShotName(name)
 
     def discover_servers(self, port=2101, multicast_address=None):
+        """Return a list of (ip, port) tuples, one for each server found. Does not connect."""
         if multicast_address is None:
             return _remotecaptury.discoverServers(port)
         return _remotecaptury.discoverServers(port, multicast_address)

@@ -282,10 +282,39 @@ static PyObject* pyDiscoverServers(PyObject* self, PyObject* args)
 		return nullptr;
 	}
 	char* serverNames = nullptr;
-	if (Captury_discoverServers(g_rc, static_cast<unsigned short>(port), multicastAddress, &serverNames) <= 0 || !serverNames) {
-		Py_RETURN_NONE;
+	int numServers;
+	Py_BEGIN_ALLOW_THREADS // discovery blocks for up to 1.5 seconds
+	numServers = Captury_discoverServers(g_rc, static_cast<unsigned short>(port), multicastAddress, &serverNames);
+	Py_END_ALLOW_THREADS
+
+	// list of (ip, port) tuples, empty if no server was found
+	PyObject* result = PyList_New(0);
+	if (result == nullptr) {
+		Captury_freeString(serverNames); // NULL is fine
+		return nullptr;
 	}
-	PyObject* result = PyUnicode_FromString(serverNames);
+	if (numServers > 0 && serverNames) {
+		const char* at = serverNames;
+		while (*at) {
+			const char* end = strchr(at, ';');
+			size_t len = end ? (size_t)(end - at) : strlen(at);
+			const char* colon = (const char*)memchr(at, ':', len);
+			if (colon) { // "<ip>:<port>"
+				int serverPort = atoi(colon + 1);
+				PyObject* server = Py_BuildValue("(s#i)", at, (Py_ssize_t)(colon - at), serverPort);
+				if (server == nullptr || PyList_Append(result, server) != 0) {
+					Py_XDECREF(server);
+					Py_DECREF(result);
+					Captury_freeString(serverNames);
+					return nullptr;
+				}
+				Py_DECREF(server);
+			}
+			if (!end)
+				break;
+			at = end + 1;
+		}
+	}
 	Captury_freeString(serverNames);
 	return result;
 }
@@ -951,7 +980,7 @@ static PyMethodDef pythonVisibleMethods[] = {
 	{"destroy", pyDestroy, METH_NOARGS, "Destroy the RemoteCaptury handle."},
 	{"connect", pyConnect, METH_VARARGS, "Connect to a Captury Live server."},
 	{"connect2", pyConnect2, METH_VARARGS, "Connect to a Captury Live server with more control."},
-	{"discoverServers", pyDiscoverServers, METH_VARARGS, "Discover Captury servers on the network."},
+	{"discoverServers", pyDiscoverServers, METH_VARARGS, "Discover Captury servers on the network. Returns a list of (ip, port) tuples (empty if none were found)."},
 	{"disconnect", pyDisconnect, METH_NOARGS, "Disconnect from the Captury Live server."},
 	{"getConnectionStatus", pyGetConnectionStatus, METH_NOARGS, "Return the connection status."},
 	{"getActors", pyGetActors, METH_NOARGS, "Return a list of actor descriptions."},

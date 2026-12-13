@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <memory>
 #include <list>
+#include <chrono>
 #include <ctime>
 #include <time.h>
 
@@ -419,9 +420,9 @@ struct RemoteCaptury {
 	volatile int	stopStreamThread = 0; // stop streaming thread
 	volatile int	stopReceiving = 0; // stop receiving thread
 
-	sockaddr_in	localAddress; // local address
-	sockaddr_in	localStreamAddress; // local address for streaming socket
-	sockaddr_in	remoteAddress; // address of server
+	sockaddr_in	localAddress = {}; // local address
+	sockaddr_in	localStreamAddress = {}; // local address for streaming socket (INADDR_ANY until connect() sets it)
+	sockaddr_in	remoteAddress = {}; // address of server
 	uint32_t	multicastAddress = INADDR_ANY;
 	uint16_t	streamSocketPort = 0;
 
@@ -475,6 +476,26 @@ struct RemoteCaptury {
 	bool receive(std::vector<char>& buffer);
 	void deleteActors();
 
+	// make sure winsock and the mutexes are set up. needed by everything that touches sockets without going through connect()
+	void initPlatform()
+	{
+	#ifdef _WIN32
+		if (!mutexesInited) {
+			InitializeCriticalSection(&mutex);
+			InitializeCriticalSection(&partialActorMutex);
+			InitializeCriticalSection(&syncMutex);
+			InitializeCriticalSection(&logMutex);
+			InitializeCriticalSection(&connectMutex);
+			mutexesInited = true;
+		}
+		if (!wsaInited) {
+			WSADATA init;
+			WSAStartup(WINSOCK_VERSION, &init);
+			wsaInited = true;
+		}
+	#endif
+	}
+	// finds all servers that answer a multicast discovery request. does not connect and does not need connectMutex.
 	bool discoverServers(unsigned short port, const char* multicastAddress, std::vector<sockaddr_in>& serverAddresses);
 	bool connect(const char* ip, unsigned short port, unsigned short localPort, unsigned short localStreamPort, int async, const char* localAddress, const char* multicastAddress);
 	bool disconnect();
@@ -2267,33 +2288,51 @@ extern "C" int Captury_connect2(RemoteCaptury* rc, const char* ip, unsigned shor
 
 extern "C" int Captury_discoverServers(RemoteCaptury* rc, unsigned short port, const char* multicastAddress, char** serverNames)
 {
-	std::vector<sockaddr_in> serverAddresses;
-	if (rc->discoverServers(port, multicastAddress, serverAddresses)) {
-		*serverNames = new char[serverAddresses.size() * 22 + 1];
-		char* at = *serverNames;
-		for (int i = 0; i < (int)serverAddresses.size(); ++i) {
-			int written = snprintf(at, 22, "%s:%d;", inet_ntoa(serverAddresses[i].sin_addr), ntohs(serverAddresses[i].sin_port));
-			at += written;
-		}
-		*at = '\0';
-		rc->log("Found servers: %s\n", *serverNames);
-		return (int)serverAddresses.size();
-	} else
+	if (serverNames == nullptr)
 		return 0;
+	*serverNames = nullptr;
+
+	std::vector<sockaddr_in> serverAddresses;
+	if (!rc->discoverServers(port, multicastAddress, serverAddresses) || serverAddresses.empty())
+		return 0;
+
+	// each entry is "<ip>:<port>;" which is at most 22 characters ("255.255.255.255:65535;")
+	const size_t maxEntryLen = 22;
+	*serverNames = new char[serverAddresses.size() * maxEntryLen + 1];
+	char* at = *serverNames;
+	for (const sockaddr_in& server : serverAddresses)
+		at += snprintf(at, maxEntryLen + 1, "%s:%d;", inet_ntoa(server.sin_addr), ntohs(server.sin_port));
+	*at = '\0';
+	rc->log("Found servers: %s\n", *serverNames);
+	return (int)serverAddresses.size();
+}
+
+// converts the multicast address to network byte order. NULL or "" select the default address
+static bool parseMulticastAddress(const char* multicastAddr, uint32_t& multicast)
+{
+	if (multicastAddr == nullptr || *multicastAddr == '\0')
+		multicastAddr = CAPTURY_MULTICAST_ADDR;
+	return inet_pton(AF_INET, multicastAddr, &multicast) > 0;
 }
 
 bool RemoteCaptury::discoverServers(unsigned short port, const char* multicastAddr, std::vector<sockaddr_in>& serverAddresses)
 {
+	initPlatform();
+
 	if (port == 0)
 		port = 2101;
-	if (multicastAddr == nullptr || *multicastAddr == '\0')
-		multicastAddr = CAPTURY_MULTICAST_ADDR;
-	if (inet_pton(AF_INET, multicastAddr, &multicastAddress) <= 0) {
-		log("RemoteCaptury: cannot connect: failed to convert multicast address %s\n", multicastAddr);
+	uint32_t multicast;
+	if (!parseMulticastAddress(multicastAddr, multicast)) {
+		log("RemoteCaptury: cannot discover servers: failed to convert multicast address %s\n", multicastAddr);
 		return false;
 	}
+
 	SOCKET discoverSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-	setSocketTimeout(discoverSock, 300); // wait 300ms for reply
+	if (discoverSock == (SOCKET)-1) {
+		log("RemoteCaptury: cannot discover servers: failed to create socket: %s\n", sockstrerror());
+		return false;
+	}
+	setSocketTimeout(discoverSock, 300); // wait 300ms for each reply
 
 	std::vector<in_addr_t> localAddrs;
 	if (localStreamAddress.sin_addr.s_addr != INADDR_ANY)
@@ -2303,65 +2342,69 @@ bool RemoteCaptury::discoverServers(unsigned short port, const char* multicastAd
 	CapturyRequestPacket pkt;
 	pkt.size = sizeof(pkt);
 	pkt.type = capturyDiscovery;
-	sockaddr_in multiAddr;
+	sockaddr_in multiAddr = {};
 	multiAddr.sin_family = AF_INET;
 	multiAddr.sin_port = htons(port+1);
-	multiAddr.sin_addr.s_addr = multicastAddress;
+	multiAddr.sin_addr.s_addr = multicast;
+	int numSent = 0;
 	for (in_addr_t addr : localAddrs) {
 		#ifdef _WIN32
 		if (addr == ntohl(INADDR_LOOPBACK)) // windows doesn't like multicast on loopback
 			continue;
 		#endif
 		setsockopt(discoverSock, IPPROTO_IP, IP_MULTICAST_IF, (const char*)&addr, sizeof(addr));
-		if (sendto(discoverSock, (const char*)&pkt, sizeof(pkt), 0, (const sockaddr*)&multiAddr, sizeof(multiAddr)) != sizeof(pkt)) {
-			log("RemoteCaptury: cannot connect. failed to send discovery on interface %s: %s\n", inet_ntoa(*(in_addr*)&addr), sockstrerror());
-			#ifndef _WIN32
-			unlockMutex(&connectMutex);
-			return false;
-			#endif
-		}
+		if (sendto(discoverSock, (const char*)&pkt, sizeof(pkt), 0, (const sockaddr*)&multiAddr, sizeof(multiAddr)) != sizeof(pkt))
+			log("RemoteCaptury: failed to send discovery on interface %s: %s\n", inet_ntoa(*(in_addr*)&addr), sockstrerror());
+		else
+			++numSent;
 	}
-	log("RemoteCaptury: discovering servers on %s:%d, sock=%d\n", multicastAddr, port+1, discoverSock);
+	if (numSent == 0) {
+		closesocket(discoverSock);
+		log("RemoteCaptury: cannot discover servers: failed to send discovery on any interface\n");
+		return false;
+	}
+	log("RemoteCaptury: discovering servers on %s:%d, sock=%d\n", inet_ntoa(*(in_addr*)&multicast), port+1, (int)discoverSock);
 
-	CapturyRevealPacket reveal;
-	sockaddr_in senderAddr;
-	socklen_t addrSize = sizeof(senderAddr);
-	if (recvfrom(discoverSock, (char*)&reveal, sizeof(reveal), 0, (sockaddr*)&senderAddr, &addrSize) == sizeof(reveal)) {
-		sockaddr_in addr;
+	// collect the replies of all servers: stop when nothing arrives for 300ms (socket timeout) or after 1.5s in total
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+	while (std::chrono::steady_clock::now() < deadline) {
+		CapturyRevealPacket reveal;
+		sockaddr_in senderAddr;
+		socklen_t addrSize = sizeof(senderAddr);
+		int received = (int)recvfrom(discoverSock, (char*)&reveal, sizeof(reveal), 0, (sockaddr*)&senderAddr, &addrSize);
+		if (received < 0)
+			break; // timeout or error
+		if (received != sizeof(reveal))
+			continue;
+
+		sockaddr_in addr = {};
 		addr.sin_family = AF_INET;
 		addr.sin_addr = senderAddr.sin_addr;
 		addr.sin_port = htons(reveal.tcpPort);
+
+		bool known = false;
+		for (const sockaddr_in& s : serverAddresses)
+			known = known || (s.sin_addr.s_addr == addr.sin_addr.s_addr && s.sin_port == addr.sin_port);
+		if (known)
+			continue;
+
 		serverAddresses.push_back(addr);
 		log("RemoteCaptury: discovered server at %s:%d\n", inet_ntoa(senderAddr.sin_addr), reveal.tcpPort);
-	} else {
-		unlockMutex(&connectMutex);
-		closesocket(discoverSock);
-		log("RemoteCaptury: cannot connect. no server was discovered: %d: %s\n", errno, strerror(errno));
-		return false;
 	}
 
 	closesocket(discoverSock);
+
+	if (serverAddresses.empty()) {
+		log("RemoteCaptury: no server was discovered\n");
+		return false;
+	}
 	return true;
 }
 
 
 bool RemoteCaptury::connect(const char* ip, unsigned short port, unsigned short localPort, unsigned short localStreamPort, int async, const char* localAddr, const char* multicastAddr)
 {
-#ifdef _WIN32
-	if (!mutexesInited) {
-		InitializeCriticalSection(&mutex);
-		InitializeCriticalSection(&partialActorMutex);
-		InitializeCriticalSection(&syncMutex);
-		InitializeCriticalSection(&logMutex);
-		InitializeCriticalSection(&connectMutex);
-		mutexesInited = true;
-	}
-	if (!wsaInited) {
-		WSADATA init;
-		WSAStartup(WINSOCK_VERSION, &init);
-		wsaInited = true;
-	}
-#endif
+	initPlatform();
 	lockMutex(&connectMutex);
 
 	if (receiveThreadRunning)
@@ -2381,8 +2424,11 @@ bool RemoteCaptury::connect(const char* ip, unsigned short port, unsigned short 
 
 	if (ip == nullptr || *ip == '\0') {
 		std::vector<sockaddr_in> serverAddresses;
-		if (!discoverServers(port, multicastAddr, serverAddresses))
+		if (!discoverServers(port, multicastAddr, serverAddresses)) {
+			unlockMutex(&connectMutex);
 			return false;
+		}
+		parseMulticastAddress(multicastAddr, multicastAddress); // the stream socket joins this group
 		remoteAddress = serverAddresses[0];
 	} else {
 		struct in_addr addr;
@@ -2426,6 +2472,7 @@ bool RemoteCaptury::connect(const char* ip, unsigned short port, unsigned short 
 // returns 1 if successful, 0 otherwise
 extern "C" int Captury_disconnect(RemoteCaptury* rc)
 {
+	rc->initPlatform(); // the mutex may not exist yet if the handle was never used
 	lockMutex(&rc->connectMutex);
 	rc->disconnect();
 	unlockMutex(&rc->connectMutex);
