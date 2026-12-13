@@ -435,6 +435,8 @@ typedef enum { capturyActors = 1, capturyActor = 2,
 	       capturyActorMetaData = 81,
 	       capturyDiscovery = 82,
 	       capturyReveal = 83,
+	       capturyActors3 = 84, // include blobs
+	       capturyBlobs = 85,
 	       capturyError = 0 } CapturyPacketTypes;
 
 // returns a string for nicer error messages
@@ -507,6 +509,24 @@ struct CapturyActorBlendShapesPacket {
 	int32_t		actorId;
 	int32_t		numBlendShapes;
 	char		blendShapeNames[];
+};
+
+struct CapturyBlobPacket {
+	int32_t		parent;
+	float		offset[3];	// offset to parent joint
+	float		size;		// radius
+	uint8_t		color[3];	// RGB color
+};
+
+// sent to client
+// as a reply to CapturyRequestPacket = capturyActors
+struct CapturyActorBlobsPacket {
+	int32_t		type;		// capturyActorBlobs
+	int32_t		size;		// size of full message including type and size
+
+	int32_t		actorId;
+	int32_t		numBlobs;
+	CapturyBlobPacket	blobs[];
 };
 
 // sent to client
