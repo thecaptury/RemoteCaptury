@@ -18,6 +18,11 @@ jobs:
       with:
         python-version: "3.x"
     
+    - name: Set version from release tag
+      if: startsWith(github.ref, 'refs/tags/')
+      shell: bash
+      run: python python/set_version.py "${{ github.ref_name }}"
+
     - name: Install build dependencies
       run: |
         python -m pip install --upgrade pip
@@ -49,6 +54,16 @@ jobs:
     steps:
     - uses: actions/checkout@v4
     
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.x"
+
+    - name: Set version from release tag
+      if: startsWith(github.ref, 'refs/tags/')
+      shell: bash
+      run: python python/set_version.py "${{ github.ref_name }}"
+
     - name: Prepare build (copy C++ sources) - Unix
       if: runner.os != 'Windows'
       run: |
